@@ -1,6 +1,9 @@
 node_modules
 
-smart-plant-ml/
+# ML code allowed, local env and caches excluded
+smart-plant-ml/mlenv/
+smart-plant-ml/__pycache__/
 *.h5
 *.pb
+
 
