@@ -1,0 +1,19 @@
+{
+  "exported_at": "2025-12-15T04:30:17.214Z",
+  "total_samples": 1,
+  "plant_name": "kangkung",
+  "data": [
+    {
+      "moisture": 100,
+      "hour": 12,
+      "days_since_water": 1.542499548611111,
+      "temperature": 25,
+      "air_humidity": 60,
+      "needs_water": 1,
+      "source": "ai_analysis",
+      "plant_name": "kangkung",
+      "ai_confidence": "Perlu Perhatian",
+      "timestamp": "2025-12-15T04:27:58.887Z"
+    }
+  ]
+}

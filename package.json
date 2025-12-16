@@ -1,0 +1,18 @@
+{
+  "scripts": {
+    "start": "node server.js",
+    "dev": "nodemon server.js",
+    "train": "python train_model.py",
+    "retrain": "python retrain_model.py"
+  },
+  "dependencies": {
+    "@google/genai": "^1.33.0",
+    "@tensorflow/tfjs": "^4.22.0",
+    "body-parser": "^2.2.1",
+    "cors": "^2.8.5",
+    "express": "^5.2.1",
+    "mqtt": "^5.14.1",
+    "node-cron": "^3.0.3",
+    "node-fetch": "^2.7.0"
+  }
+}

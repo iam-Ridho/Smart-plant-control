@@ -1,0 +1,607 @@
+const express = require('express');
+const mqtt = require('mqtt');
+const cors = require('cors');
+const { GoogleGenAI } = require('@google/genai');
+const tf = require('@tensorflow/tfjs');
+const path = require('path');
+const fs = require('fs');
+
+const app = express();
+const PORT = 3000;
+
+app.use(cors());
+app.use(express.json());
+app.use(express.static('public'));
+app.use('/models', express.static(path.join(__dirname, 'models')));
+
+// ============================================
+// GEMINI AI SETUP
+// ============================================
+const GEMINI_API_KEY = 'AIzaSyAwYI1cSMUBFEmDdMXm-pwAyhpd4bQg584';
+let genAI = null;
+
+try {
+    genAI = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
+    console.log('✅ Gemini AI initialized');
+} catch (error) {
+    console.error('❌ Gemini AI failed:', error.message);
+}
+
+// ============================================
+// SIMPLE PLANT CONFIGURATION
+// ============================================
+let systemConfig = {
+    ml_auto_predict: true,
+    ai_auto_analysis: false,
+    ai_analysis_interval: 1800000,
+    ai_analysis_threshold: 20,
+    plant_name: ''  // User akan input sendiri
+};
+
+let aiAnalysisHistory = [];
+let lastAIAnalysisTime = Date.now();
+let dataPointsSinceLastAI = 0;
+let aiRequestCount = 0;
+let lastAIRequestTime = Date.now();
+
+// ============================================
+// MACHINE LEARNING SETUP
+// ============================================
+let mlModel = null;
+let scalerParams = null;
+let mlPredictions = [];
+
+async function loadMLModel() {
+    try {
+        console.log('🤖 Checking ML model files...');
+        const modelPath = path.join(__dirname, 'models', 'plant-model', 'model.json');
+        if (!fs.existsSync(modelPath)) {
+            console.warn('⚠️  Model not found at', modelPath);
+            return false;
+        }
+        console.log('✅ Model files found');
+        return true;
+    } catch (error) {
+        console.error('❌ ML Model check failed:', error.message);
+        return false;
+    }
+}
+
+async function loadModelAfterServerStart() {
+    try {
+        const modelUrl = `http://localhost:${PORT}/models/plant-model/model.json`;
+        console.log('🔄 Loading ML model from:', modelUrl);
+        mlModel = await tf.loadLayersModel(modelUrl);
+        console.log('✅ ML Model loaded successfully');
+        
+        const scalerPath = path.join(__dirname, 'scaler_params.json');
+        if (fs.existsSync(scalerPath)) {
+            scalerParams = JSON.parse(fs.readFileSync(scalerPath, 'utf8'));
+            console.log('✅ Scaler parameters loaded');
+        } else {
+            scalerParams = {
+                mean: [50.0, 11.5, 3.5, 25.0, 60.0],
+                scale: [28.87, 6.93, 2.02, 5.77, 17.32]
+            };
+        }
+        console.log('🎯 ML System ready');
+        return true;
+    } catch (error) {
+        console.error('❌ Model loading failed:', error.message);
+        return false;
+    }
+}
+
+function normalizeFeatures(features, mean, scale) {
+    return features.map((val, idx) => (val - mean[idx]) / scale[idx]);
+}
+
+async function runMLPrediction(moisture, hour, daysSinceWater, temperature, airHumidity) {
+    if (!mlModel || !scalerParams) {
+        throw new Error('ML model not loaded');
+    }
+    try {
+        const features = [moisture, hour, daysSinceWater, temperature, airHumidity];
+        const normalized = normalizeFeatures(features, scalerParams.mean, scalerParams.scale);
+        const inputTensor = tf.tensor2d([normalized]);
+        const prediction = mlModel.predict(inputTensor);
+        const score = (await prediction.data())[0];
+        inputTensor.dispose();
+        prediction.dispose();
+        return {
+            score: score,
+            needs_water: score > 0.5,
+            confidence: score * 100,
+            features: { moisture, hour, daysSinceWater, temperature, airHumidity }
+        };
+    } catch (error) {
+        console.error('❌ Prediction error:', error);
+        throw error;
+    }
+}
+
+// ============================================
+// AI ANALYSIS WITH DYNAMIC PLANT INPUT
+// ============================================
+async function runAIAnalysis(moisture, historyData = null, plantName = null) {
+    if (!genAI) {
+        throw new Error('Gemini AI not available');
+    }
+
+    // Rate limiting
+    const now = Date.now();
+    if (now - lastAIRequestTime < 60000) {
+        if (aiRequestCount >= 10) {
+            throw new Error('Rate limit: Too many AI requests. Please wait.');
+        }
+    } else {
+        aiRequestCount = 0;
+        lastAIRequestTime = now;
+    }
+    aiRequestCount++;
+
+    try {
+        // Get plant name (from parameter or system config)
+        const plant = plantName || systemConfig.plant_name || 'tanaman';
+
+        // Build history string
+        let historyStr = '';
+        if (historyData && Array.isArray(historyData)) {
+            historyStr = historyData.slice(-24).map(d => d.moisture).join(', ');
+        } else if (sensorData.length > 0) {
+            historyStr = sensorData.slice(-24).map(d => d.moisture).join(', ');
+        }
+
+        // ML context
+        let mlContext = '';
+        if (mlPredictions.length > 0) {
+            const lastPrediction = mlPredictions[mlPredictions.length - 1];
+            mlContext = `\n- Prediksi ML: ${lastPrediction.needs_water ? 'Perlu disiram' : 'Tidak perlu disiram'} (confidence: ${lastPrediction.confidence.toFixed(1)}%)`;
+        }
+
+        // Create AI prompt - Let AI figure out the plant characteristics
+        const prompt = `Anda adalah ahli pertanian dan spesialis perawatan tanaman.
+
+TANAMAN: ${plant}
+
+KONDISI SAAT INI:
+- Kelembaban tanah: ${moisture}%
+- Riwayat kelembaban 24 jam terakhir: ${historyStr || 'Tidak ada data'}${mlContext}
+
+TUGAS ANDA:
+1. Identifikasi karakteristik tanaman "${plant}" (kelembaban optimal, frekuensi penyiraman, kebutuhan cahaya, dll)
+2. Analisis apakah kelembaban ${moisture}% sesuai untuk "${plant}"
+3. Berikan rekomendasi perawatan yang SPESIFIK untuk "${plant}"
+4. Berikan tips praktis yang bisa langsung diterapkan
+
+Format JSON (HANYA JSON, tanpa markdown):
+{
+  "plant_identified": "Nama lengkap tanaman (misal: Tomat/Tomato)",
+  "recommendation": "Rekomendasi singkat dan actionable KHUSUS untuk tanaman ini",
+  "watering_schedule": "Jadwal penyiraman yang sesuai untuk tanaman ini",
+  "moisture_analysis": "Apakah kelembaban ${moisture}% sudah optimal untuk ${plant}? Jelaskan.",
+  "optimal_moisture_range": "Rentang kelembaban optimal (misal: 60-80%)",
+  "tips": [
+    "Tip spesifik #1 untuk ${plant}",
+    "Tip spesifik #2 untuk ${plant}",
+    "Tip spesifik #3 untuk ${plant}"
+  ],
+  "health_status": "Status kesehatan (Sangat Baik/Baik/Perlu Perhatian/Buruk)",
+  "urgent_action": "Tindakan segera jika diperlukan, atau null",
+  "sunlight_needs": "Kebutuhan cahaya untuk tanaman ini",
+  "ideal_temperature": "Suhu ideal untuk tanaman ini"
+}`;
+
+        const response = await genAI.models.generateContent({
+            model: 'gemini-2.0-flash-exp',
+            contents: prompt
+        });
+
+        let text = response.text.trim();
+        text = text.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
+        const jsonMatch = text.match(/\{[\s\S]*\}/);
+
+        if (jsonMatch) {
+            const result = JSON.parse(jsonMatch[0]);
+            result.plant_name = plant;
+            return result;
+        } else {
+            return {
+                plant_name: plant,
+                plant_identified: plant,
+                recommendation: text,
+                watering_schedule: "Sesuaikan dengan kondisi",
+                moisture_analysis: `Kelembaban ${moisture}% untuk ${plant}`,
+                optimal_moisture_range: "40-80%",
+                tips: ["Pantau kelembaban secara rutin"],
+                health_status: "Baik",
+                urgent_action: null,
+                sunlight_needs: "-",
+                ideal_temperature: "-"
+            };
+        }
+
+    } catch (error) {
+        if (error.status === 429) {
+            console.error('⚠️  Rate limit exceeded');
+            throw new Error('Rate limit exceeded. Please wait a few minutes.');
+        }
+        console.error('❌ AI Analysis error:', error);
+        throw error;
+    }
+}
+
+// ============================================
+// MQTT SETUP
+// ============================================
+const mqttOptions = {
+    clientId: 'nodejs-plant-' + Math.random().toString(16).substr(2, 8),
+    username: 'ridho',
+    password: 'Ridho123.',
+    protocol: 'mqtts',
+    port: 8883,
+    reconnectPeriod: 5000,
+    connectTimeout: 30000,
+    clean: true,
+    rejectUnauthorized: true
+};
+
+const mqttClient = mqtt.connect(
+    'mqtts://f6c3bd764c054b5089d29b5a566ebaa1.s1.eu.hivemq.cloud:8883',
+    mqttOptions
+);
+
+let sensorData = [];
+let lastSensor = {};
+let lastWateringTime = loadLastWateringTime(); // Load from file
+let pumpStatus = 'off';
+let autoMode = false;
+const MAX_HISTORY = 1000;
+
+// ============================================
+// PERSISTENT WATERING TIMESTAMP
+// ============================================
+function loadLastWateringTime() {
+    try {
+        const filePath = path.join(__dirname, 'last_watering.json');
+        if (fs.existsSync(filePath)) {
+            const data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+            console.log(`💧 Last watering loaded: ${new Date(data.timestamp).toLocaleString()}`);
+            return data.timestamp;
+        }
+    } catch (error) {
+        console.error('Error loading watering time:', error);
+    }
+    return Date.now(); // Default to now if no file
+}
+
+function saveLastWateringTime(timestamp) {
+    try {
+        const filePath = path.join(__dirname, 'last_watering.json');
+        fs.writeFileSync(filePath, JSON.stringify({
+            timestamp: timestamp,
+            date: new Date(timestamp).toISOString()
+        }));
+        console.log(`💾 Watering time saved: ${new Date(timestamp).toLocaleString()}`);
+    } catch (error) {
+        console.error('Error saving watering time:', error);
+    }
+}
+
+mqttClient.on('connect', () => {
+    console.log('✅ MQTT Connected');
+    mqttClient.subscribe(['plant/sensor', 'plant/status'], (err) => {
+        if (!err) console.log('✅ Subscribed to topics');
+    });
+});
+
+mqttClient.on('error', (error) => {
+    console.error('❌ MQTT Error:', error.message);
+});
+
+mqttClient.on('message', async (topic, message) => {
+    try {
+        const data = JSON.parse(message.toString());
+
+        if (topic === 'plant/sensor') {
+            data.timestamp = new Date().toISOString();
+            lastSensor = data;
+            
+            if (data.pump_status !== undefined) pumpStatus = data.pump_status;
+            if (data.auto_mode !== undefined) autoMode = data.auto_mode;
+
+            sensorData.push(data);
+            if (sensorData.length > MAX_HISTORY) sensorData.shift();
+
+            console.log(`📊 Sensor: ${data.moisture}% | Pump: ${pumpStatus}`);
+            
+            // Auto ML Prediction
+            if (systemConfig.ml_auto_predict && mlModel && scalerParams) {
+                try {
+                    const hour = new Date().getHours();
+                    const daysSinceWater = (Date.now() - lastWateringTime) / (1000 * 60 * 60 * 24);
+                    const prediction = await runMLPrediction(data.moisture, hour, daysSinceWater, 25, 60);
+                    const predictionData = { ...prediction, timestamp: new Date().toISOString(), auto: true };
+                    mlPredictions.push(predictionData);
+                    if (mlPredictions.length > 100) mlPredictions.shift();
+                    if (prediction.needs_water) {
+                        console.log(`🌱 ML: Water needed (${prediction.confidence.toFixed(1)}%)`);
+                    }
+                    mqttClient.publish('plant/ml/prediction', JSON.stringify(predictionData));
+                } catch (error) {
+                    console.error('❌ Auto ML error:', error.message);
+                }
+            }
+        }
+        
+        if (topic === 'plant/status') {
+            if (data.pump !== undefined) {
+                pumpStatus = data.pump;
+                if (data.pump === 'on') {
+                    lastWateringTime = Date.now();
+                    saveLastWateringTime(lastWateringTime); // ← SAVE TO FILE!
+                }
+            }
+            if (data.auto !== undefined) autoMode = data.auto;
+        }
+    } catch (error) {
+        console.error('❌ Message error:', error.message);
+    }
+});
+
+// ============================================
+// API ENDPOINTS
+// ============================================
+
+app.get('/api/config', (req, res) => {
+    res.json({
+        success: true,
+        config: systemConfig,
+        status: {
+            ml_model_loaded: mlModel !== null,
+            ai_available: genAI !== null
+        }
+    });
+});
+
+app.post('/api/config', (req, res) => {
+    const { ml_auto_predict, ai_auto_analysis, plant_name } = req.body;
+    
+    if (ml_auto_predict !== undefined) {
+        systemConfig.ml_auto_predict = ml_auto_predict;
+    }
+    if (ai_auto_analysis !== undefined) {
+        systemConfig.ai_auto_analysis = ai_auto_analysis;
+    }
+    if (plant_name !== undefined) {
+        systemConfig.plant_name = plant_name;
+        console.log(`🌱 Plant set to: ${plant_name}`);
+    }
+    
+    res.json({ success: true, config: systemConfig });
+});
+
+app.get('/api/sensor/latest', (req, res) => {
+    res.json({ ...lastSensor, pump_status: pumpStatus, auto_mode: autoMode });
+});
+
+app.get('/api/sensor/history', (req, res) => {
+    const limit = parseInt(req.query.limit) || 100;
+    res.json(sensorData.slice(-limit));
+});
+
+app.get('/api/status', (req, res) => {
+    const daysSinceWater = (Date.now() - lastWateringTime) / (1000 * 60 * 60 * 24);
+    res.json({
+        success: true,
+        pump_status: pumpStatus,
+        auto_mode: autoMode,
+        plant_name: systemConfig.plant_name,
+        last_watering: new Date(lastWateringTime).toISOString(),
+        days_since_watering: daysSinceWater.toFixed(2),
+        hours_since_watering: ((Date.now() - lastWateringTime) / (1000 * 60 * 60)).toFixed(1),
+        mqtt_connected: mqttClient.connected,
+        timestamp: new Date().toISOString()
+    });
+});
+
+// NEW: Update last watering time manually
+app.post('/api/watering/manual', (req, res) => {
+    const { timestamp } = req.body;
+    
+    if (timestamp) {
+        // Set specific timestamp
+        lastWateringTime = new Date(timestamp).getTime();
+    } else {
+        // Set to now
+        lastWateringTime = Date.now();
+    }
+    
+    saveLastWateringTime(lastWateringTime);
+    
+    const daysSince = (Date.now() - lastWateringTime) / (1000 * 60 * 60 * 24);
+    
+    res.json({
+        success: true,
+        message: 'Last watering time updated',
+        last_watering: new Date(lastWateringTime).toISOString(),
+        days_since: daysSince.toFixed(2)
+    });
+});
+
+// NEW: Get watering history/stats
+app.get('/api/watering/stats', (req, res) => {
+    const daysSince = (Date.now() - lastWateringTime) / (1000 * 60 * 60 * 24);
+    const hoursSince = (Date.now() - lastWateringTime) / (1000 * 60 * 60);
+    
+    res.json({
+        success: true,
+        last_watering: {
+            timestamp: lastWateringTime,
+            date: new Date(lastWateringTime).toISOString(),
+            readable: new Date(lastWateringTime).toLocaleString('id-ID')
+        },
+        time_since: {
+            days: daysSince.toFixed(2),
+            hours: hoursSince.toFixed(1),
+            minutes: Math.floor(hoursSince * 60)
+        },
+        should_water: daysSince >= 2 // Example threshold
+    });
+});
+
+app.post('/api/control/pump', (req, res) => {
+    const { action, duration } = req.body;
+    if (!mqttClient.connected) {
+        return res.status(503).json({ success: false, error: 'MQTT not connected' });
+    }
+    mqttClient.publish('plant/control', JSON.stringify({ pump: action, duration: duration || 5000 }), (err) => {
+        if (err) return res.status(500).json({ success: false, error: 'Publish failed' });
+        pumpStatus = action;
+        if (action === 'on') {
+            lastWateringTime = Date.now();
+            saveLastWateringTime(lastWateringTime); // ← SAVE TO FILE!
+        }
+        res.json({ success: true, message: `Pump ${action}` });
+    });
+});
+
+app.post('/api/control/mode', (req, res) => {
+    const { auto } = req.body;
+    if (!mqttClient.connected) {
+        return res.status(503).json({ success: false, error: 'MQTT not connected' });
+    }
+    mqttClient.publish('plant/control', JSON.stringify({ auto }), (err) => {
+        if (err) return res.status(500).json({ success: false, error: 'Publish failed' });
+        autoMode = auto;
+        res.json({ success: true, message: `Auto mode: ${auto}` });
+    });
+});
+
+app.get('/api/analytics', (req, res) => {
+    if (sensorData.length === 0) {
+        return res.json({ message: 'No data', average_moisture: 0, total_readings: 0 });
+    }
+    const moistures = sensorData.map(d => d.moisture);
+    const avg = moistures.reduce((a, b) => a + b, 0) / moistures.length;
+    res.json({
+        average_moisture: avg.toFixed(2),
+        min_moisture: Math.min(...moistures),
+        max_moisture: Math.max(...moistures),
+        total_readings: sensorData.length,
+        ml_predictions: mlPredictions.length,
+        ai_analysis_count: aiAnalysisHistory.length
+    });
+});
+
+app.get('/api/health', (req, res) => {
+    res.json({
+        status: 'ok',
+        mqtt_connected: mqttClient.connected,
+        ai_enabled: genAI !== null,
+        ml_enabled: mlModel !== null,
+        data_points: sensorData.length,
+        uptime: process.uptime(),
+        current_plant: systemConfig.plant_name || 'Not set'
+    });
+});
+
+// ML Endpoints
+app.post('/api/ml/predict', async (req, res) => {
+    if (!mlModel || !scalerParams) {
+        return res.status(503).json({ error: 'ML model not loaded' });
+    }
+    try {
+        const { moisture, hour, days_since_water, temperature, air_humidity } = req.body;
+        if (moisture === undefined) return res.status(400).json({ error: 'Missing moisture' });
+        const prediction = await runMLPrediction(
+            moisture,
+            hour || new Date().getHours(),
+            days_since_water || 0,
+            temperature || 25,
+            air_humidity || 60
+        );
+        res.json({ success: true, ...prediction, timestamp: new Date().toISOString() });
+    } catch (error) {
+        res.status(500).json({ error: 'Prediction failed', message: error.message });
+    }
+});
+
+app.get('/api/ml/predictions', (req, res) => {
+    const limit = parseInt(req.query.limit) || 50;
+    res.json(mlPredictions.slice(-limit));
+});
+
+// AI Endpoints - WITH PLANT NAME
+app.post('/api/ai/advice', async (req, res) => {
+    if (!genAI) {
+        return res.status(503).json({ error: 'AI not available' });
+    }
+    try {
+        const { moisture, history, plant_name } = req.body;
+        
+        if (moisture === undefined) {
+            return res.status(400).json({ error: 'Missing moisture value' });
+        }
+        
+        if (!plant_name || plant_name.trim() === '') {
+            return res.status(400).json({ error: 'Please specify plant name' });
+        }
+
+        // Update system config if plant name provided
+        if (plant_name) {
+            systemConfig.plant_name = plant_name;
+        }
+
+        const analysis = await runAIAnalysis(moisture, history, plant_name);
+        
+        const aiData = {
+            success: true,
+            ...analysis,
+            generated_at: new Date().toISOString(),
+            moisture: moisture,
+            auto: false
+        };
+        
+        aiAnalysisHistory.push(aiData);
+        if (aiAnalysisHistory.length > 50) aiAnalysisHistory.shift();
+        
+        res.json(aiData);
+    } catch (error) {
+        res.status(500).json({ error: 'AI advice failed', message: error.message });
+    }
+});
+
+app.get('/api/ai/history', (req, res) => {
+    const limit = parseInt(req.query.limit) || 20;
+    res.json(aiAnalysisHistory.slice(-limit));
+});
+
+// ============================================
+// START SERVER
+// ============================================
+async function startServer() {
+    await loadMLModel();
+    app.listen(PORT, '0.0.0.0', () => {
+        console.log('\n' + '='.repeat(60));
+        console.log('🌱 Smart Plant Control - Dynamic Plant AI');
+        console.log('='.repeat(60));
+        console.log(`📡 Server: http://localhost:${PORT}`);
+        console.log(`🤖 Gemini AI: ${genAI ? '✅ Enabled' : '⚠️  Disabled'}`);
+        console.log(`💡 Just type your plant name - AI will figure it out!`);
+        console.log('='.repeat(60));
+        
+        setTimeout(async () => {
+            await loadModelAfterServerStart();
+            console.log('🎉 System ready!\n');
+        }, 1000);
+    });
+}
+
+startServer();
+
+process.on('SIGINT', () => {
+    console.log('\n🛑 Shutting down...');
+    mqttClient.end();
+    process.exit(0);
+});

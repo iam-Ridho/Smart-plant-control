@@ -1,0 +1,385 @@
+const express = require('express');
+const mqtt = require('mqtt');
+const cors = require('cors');
+const { GoogleGenAI } = require('@google/genai');
+
+const app = express();
+const PORT = 3000;
+
+app.use(cors());
+app.use(express.json());
+app.use(express.static('public'));
+
+const GEMINI_API_KEY = 'AIzaSyAwYI1cSMUBFEmDdMXm-pwAyhpd4bQg584';
+
+let genAI = null;
+
+try {
+    genAI = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
+    console.log('Gemini AI initialized successfully');
+} catch (error) {
+    console.error('Gemini AI initialization failed:', error.message);
+}
+
+// MQTT SETUP
+const mqttClient = mqtt.connect('mqtt://f6c3bd764c054b5089d29b5a566ebaa1.s1.eu.hivemq.cloud:8883', {
+    clientId: 'nodejs-' + Math.random().toString(16).substr(2, 8),
+    username: 'ridho',
+    password: 'Ridho123.'
+});
+
+// Storage data
+let sensorData = [];
+let lastSensor = {};
+const MAX_HISTORY = 1000;
+
+// MQTT CONNECTION
+mqttClient.on('connect', () => {
+    console.log('Connected to MQTT broker');
+    mqttClient.subscribe(['plant/sensor', 'plant/status'], (err) => {
+        if (!err) {
+            console.log('Subscribed to MQTT topics');
+        }
+    });
+});
+
+mqttClient.on('message', (topic, message) => {
+    try {
+        const data = JSON.parse(message.toString());
+
+        if (topic == 'plant/sensor') {
+            data.timestamp = new Date().toISOString();
+            lastSensor = data;
+
+            sensorData.push(data);
+            if (sensorData.length > MAX_HISTORY) {
+                sensorData.shift();
+            }
+
+            console.log(`📊 Sensor: ${data.moisture}% | Pump: ${data.pump_status}`);
+        }
+
+    } catch (error) {
+        console.error('Error: ', error);
+    }
+});
+
+mqttClient.on('error', (error) => {
+    console.error('MQTT Error: ', error);
+});
+
+
+// API ENDPOINTS
+app.get('/api/sensor/latest', (req, res) => {
+    res.json(lastSensor);
+});
+
+app.get('/api/sensor/history', (req, res) => {
+    const limit = parseInt(req.query.limit) || 100;
+    res.json(sensorData.slice(-limit));
+});
+
+app.post('/api/control/pump', (req, res) => {
+    const { action, duration } = req.body;
+
+    const payload = {
+        pump: action,
+        duration: duration || 5000
+    };
+
+    mqttClient.publish('plant/control', JSON.stringify(payload));
+
+    console.log(`Pump Control: ${action}`);
+    res.json({ success: true, message: `Pump ${action}` });
+});
+
+app.post('/api/control/mode', (req, res) => {
+    const { auto } = req.body;
+
+    mqttClient.publish('plant/control', JSON.stringify({ auto }));
+
+    console.log(`Auto Mode: ${auto ? 'ON' : 'OFF'}`);
+    res.json({ success: true, message: `Auto mode: ${auto}` });
+});
+
+app.get('/api/analytics', (req, res) => {
+    if (sensorData.length == 0) {
+        return res.json({
+            message: 'No data',
+            average_moisture: 0,
+            min_moisture: 0,
+            max_moisture: 0,
+            total_readings: 0
+        })
+    }
+
+    const moistures = sensorData.map(d => d.moisture);
+    const avg = moistures.reduce((a, b) => a + b, 0) / moistures.length;
+    const min = Math.min(...moistures);
+    const max = Math.max(...moistures);
+
+    res.json({
+        average_moisture: avg.toFixed(2),
+        min_moisture: min,
+        max_moisture: max,
+        total_readings: sensorData.length,
+        last_updated: lastSensor.timestamp || new Date().toISOString()
+    });
+});
+
+app.get('/api/health', (req, res) => {
+    res.json({
+        status: 'ok',
+        mqtt_connected: mqttClient.connected,
+        ai_enabled: genAI !== null,
+        data_points: sensorData.length,
+        uptime: process.uptime()
+    });
+});
+
+
+// API ENDPOINTS - AI
+// Test AI connection
+app.get('/api/ai/test', async (req, res) => {
+    if (!genAI) {
+        return res.json({
+            status: 'disabled',
+            message: 'Gemini AI not configured'
+        });
+    }
+
+    try {
+        const response = await genAI.models.generateContent({
+            model: 'gemini-2.5-flash',
+            contents: 'AI berfungsi dengan baik dalam bahasa Indonesia'
+        });
+
+        res.json({
+            status: 'ok',
+            message: 'Gemini AI is working!',
+            test_response: response.text
+        });
+    } catch (error) {
+        console.error('AI test error:', error);
+        res.status(500).json({
+            status: 'error',
+            message: error.message
+        });
+    }
+});
+
+// Get AI advice
+app.post('/api/ai/advice', async (req, res) => {
+    if (!genAI) {
+        return res.status(503).json({
+            error: 'AI service not available',
+            message: 'Gemini AI not configured'
+        });
+    }
+
+    try {
+        const { moisture, history } = req.body;
+
+        if (moisture === undefined) {
+            return res.status(400).json({
+                error: 'Missing moisture value'
+            });
+        }
+
+        let historyStr = '';
+        if (history && Array.isArray(history)) {
+            historyStr = history.slice(-24).join(', ');
+        } else if (sensorData.length > 0) {
+            historyStr = sensorData
+                .slice(-24)
+                .map(d => d.moisture)
+                .join(', ');
+        }
+
+        // Create prompt
+        const prompt = `
+        Anda adalah ahli pertanian dan perawatan tanaman yang berpengalaman.
+
+        Berikan rekomendasi perawatan untuk tanaman dengan kondisi berikut:
+        - Kelembaban tanah saat ini: ${moisture}%
+        - Riwayat kelembaban 24 jam terakhir: ${historyStr || 'Tidak ada data'}
+
+        Berikan rekomendasi dalam format JSON dengan struktur berikut (HANYA JSON, tanpa markdown atau backticks):
+        {
+        "recommendation": "Rekomendasi utama dalam 1-2 kalimat singkat",
+        "watering_schedule": "Saran jadwal penyiraman yang spesifik",
+        "tips": ["tip praktis 1", "tip praktis 2", "tip praktis 3"],
+        "health_status": "Status kesehatan tanaman (Sangat Baik/Baik/Perlu Perhatian/Buruk)"
+        }
+        `;
+
+        console.log('Requesting AI advice...');
+
+        const response = await genAI.models.generateContent({
+            model: 'gemini-2.5-flash',
+            contents: prompt
+        });
+
+        const text = response.text;
+
+        console.log('AI response received');
+
+        // Clean response
+        let cleanText = text.trim();
+        cleanText = cleanText.replace(/```json\n?/g, '');
+        cleanText = cleanText.replace(/```\n?/g, '');
+        cleanText = cleanText.trim();
+
+        //extract JSON
+        const jsonMatch = cleanText.match(/\{[\s\S]*\}/);
+
+        if (jsonMatch) {
+            try {
+                const advice = JSON.parse(jsonMatch[0]);
+                res.json({
+                    success: true,
+                    ...advice,
+                    generated_at: new Date().toISOString()
+                });
+            } catch (parseError) {
+                console.error('JSON parse error:', parseError);
+                res.json({
+                    success: true,
+                    recommendation: text,
+                    watering_schedule: "Sesuaikan dengan kondisi tanaman",
+                    tips: ["Pantau kelembaban secara berkala"],
+                    health_status: "Perlu evaluasi",
+                    generated_at: new Date().toISOString()
+                });
+            }
+        } else {
+            res.json({
+                success: true,
+                recommendation: text,
+                watering_schedule: "Sesuaikan dengan kondisi tanaman",
+                tips: ["Pantau kelembaban secara berkala"],
+                health_status: "Baik",
+                generated_at: new Date().toISOString()
+            });
+        }
+
+    } catch (error) {
+        console.error('Gemini AI error:', error);
+        res.status(500).json({
+            error: 'Failed to get AI advice',
+            message: error.message
+        });
+    }
+});
+
+// Get AI analysis
+app.post('/api/ai/analyze', async (req, res) => {
+    if (!genAI) {
+        return res.status(503).json({
+            error: 'AI service not available'
+        });
+    }
+
+    try {
+        const recentData = sensorData.slice(-48);
+
+        if (recentData.length < 5) {
+            return res.status(400).json({
+                error: 'Insufficient data',
+                message: 'Need at least 5 sensor readings for analysis'
+            });
+        }
+
+        const moistures = recentData.map(d => d.moisture);
+        const avg = (moistures.reduce((a, b) => a + b, 0) / moistures.length).toFixed(1);
+        const min = Math.min(...moistures);
+        const max = Math.max(...moistures);
+        const trend = moistures[moistures.length - 1] - moistures[0];
+
+        const prompt = `
+            Sebagai ahli tanaman, analisis data berikut:
+            - Kelembaban rata-rata: ${avg}%
+            - Kelembaban minimum: ${min}%
+            - Kelembaban maksimum: ${max}%
+            - Trend: ${trend > 0 ? 'Meningkat' : trend < 0 ? 'Menurun' : 'Stabil'} (${Math.abs(trend).toFixed(1)}%)
+            - Data 48 jam terakhir: ${moistures.join(', ')}
+
+            Berikan analisis dalam format JSON (HANYA JSON, tanpa markdown):
+            {
+            "overall_health": "Status kesehatan keseluruhan",
+            "trend_analysis": "Analisis trend kelembaban",
+            "concerns": ["Masalah yang perlu diperhatikan"],
+            "recommendations": ["Rekomendasi aksi konkret"]
+            }
+            `;
+
+        console.log('Requesting AI analysis...');
+
+        const response = await genAI.models.generateContent({
+            model: 'gemini-2.5-flash',
+            contents: prompt
+        });
+
+        let text = response.text.trim();
+
+        // Clean markdown
+        text = text.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
+
+        const jsonMatch = text.match(/\{[\s\S]*\}/);
+
+        if (jsonMatch) {
+            const analysis = JSON.parse(jsonMatch[0]);
+            res.json({
+                success: true,
+                stats: { avg, min, max, trend: trend.toFixed(1) },
+                ...analysis,
+                generated_at: new Date().toISOString()
+            });
+        } else {
+            res.json({
+                success: true,
+                stats: { avg, min, max, trend: trend.toFixed(1) },
+                overall_health: text,
+                generated_at: new Date().toISOString()
+            });
+        }
+
+    } catch (error) {
+        console.error('AI analysis error:', error);
+        res.status(500).json({
+            error: 'Failed to analyze data',
+            message: error.message
+        });
+    }
+});
+
+// START SERVER
+app.listen(PORT, () => {
+    console.log('\n' + '='.repeat(50));
+    console.log('🌱 Smart Plant Control Server');
+    console.log('='.repeat(50));
+    console.log(`📡 Server: http://localhost:3000`);
+    console.log(`🔌 MQTT: ${mqttClient.connected ? 'Connected' : 'Connecting...'}`);
+    console.log(`🤖 Gemini AI: ${genAI ? '✅ Enabled' : '⚠️  Disabled'}`);
+    console.log('='.repeat(50));
+    console.log('\n📚 API Endpoints:');
+    console.log('  Basic:');
+    console.log('    GET  /api/health');
+    console.log('    GET  /api/sensor/latest');
+    console.log('    GET  /api/sensor/history');
+    console.log('    POST /api/control/pump');
+    console.log('    POST /api/control/mode');
+    console.log('    GET  /api/analytics');
+    console.log('  AI:');
+    console.log('    GET  /api/ai/test');
+    console.log('    POST /api/ai/advice');
+    console.log('    POST /api/ai/analyze');
+    console.log('\n💡 Dashboard: http://localhost:3000');
+    console.log('');
+});
+
+process.on('SIGINT', () => {
+    console.log('\n🛑 Shutting down...');
+    mqttClient.end();
+    process.exit(0);
+});

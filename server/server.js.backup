@@ -1,0 +1,157 @@
+const express = require('express');
+const mqtt = require('mqtt');
+const cors = require('cors');
+
+const app = express();
+const PORT = 3000;
+
+app.use(cors());
+app.use(express.json());
+app.use(express.static('public'));
+
+//MQTT
+const mqttClient =mqtt.connect('mqtt://f6c3bd764c054b5089d29b5a566ebaa1.s1.eu.hivemq.cloud:8883', {
+    clientId: 'nodejs-' + Math.random().toString(16).substr(2, 8),
+    username: 'ridho',
+    password: 'Ridho123.'
+});
+
+//Storage data
+let sensorData = [];
+let lastSensor = {};
+const MAX_HISTORY = 1000;
+
+
+//MQTT Connection
+mqttClient.on('connect', () => {
+    console.log('Connected to MQTT broker');
+    mqttClient.subscribe(['plant/sensor', 'plant/status'], (err) => {
+        if(!err) {
+            console.log('Subscribed to MQTT topics');
+        }
+    });
+});
+
+mqttClient.on('message', (topic, message) => {
+    try {
+        const data = JSON.parse(message.toString());
+
+        if(topic == 'plant/sensor') {
+            data.timestamp = new Date().toISOString();
+            lastSensor = data;
+
+            sensorData.push(data);
+            if(sensorData.length > MAX_HISTORY) {
+                sensorData.shift();
+            }
+
+            console.log(`Sensor: ${data.moisture}% | Pump: ${data.pump_status}`);
+        }
+
+    } catch (error) {
+        console.error('Error: ', error);
+    }
+});
+
+mqttClient.on('error', (error) => {
+    console.error('MQTT Error: ', error);
+});
+
+//API Endpoints
+
+//Get latest sensor Data
+app.get('/api/sensor/latest', (req, res) => {
+    res.json(lastSensor);
+});
+
+//Get sensor history
+app.get('/api/sensor/history', (req, res) => {
+    const limit = parseInt(req.query.limit) || 100;
+    res.json(sensorData.slice(-limit));
+});
+
+//Control Pump
+app.post('/api/control/pump', (req, res) => {
+    const { action, duration } = req.body;
+
+    const payload = {
+        pump: action,
+        duration: duration || 5000
+    };
+
+    mqttClient.publish('plant/control', JSON.stringify(payload));
+
+    console.log(`Pump Control: ${action}`);
+    res.json({ success: true, message: `Pump ${action}` });
+});
+
+//Auto mode
+app.post('/api/control/mode', (req, res) => {
+    const { auto } = req.body;
+
+    mqttClient.publish('plant/control', JSON.stringify({ auto }));
+
+    console.log(`Auto Mode: ${auto ? 'ON' : 'OFF'}`);
+    res.json({ success: true, message: `Auto mode: ${auto}` });
+});
+
+//Analisis
+app.get('/api/analytics', (req, res) => {
+    if (sensorData.length == 0) {
+        return res.json({
+            message: 'No data',
+            average_moisture: 0,
+            min_moisture: 0,
+            max_moisture: 0,
+            total_readings: 0
+        })
+    }
+
+    const moistures = sensorData.map(d => d.moisture);
+    const avg = moistures.reduce((a, b) => a + b, 0) / moistures.length;
+    const min = Math.min(...moistures);
+    const max = Math.max(...moistures);
+
+    res.json({
+        average_moisture: avg.toFixed(2),
+        min_moisture: min,
+        max_moisture: max,
+        total_readings: sensorData.length,
+        last_updated: lastSensor.timestamp || new Date().toISOString()
+    });
+
+});
+
+// Health check
+app.get('/api/health', (req, res) => {
+  res.json({
+    status: 'ok',
+    mqtt_connected: mqttClient.connected,
+    data_points: sensorData.length,
+    uptime: process.uptime()
+  });
+});
+
+
+app.listen(PORT, () => {
+  console.log('\n' + '='.repeat(50));
+  console.log('🌱 Smart Plant Control Server (Basic)');
+  console.log('='.repeat(50));
+  console.log(`📡 Server: http://localhost:${PORT}`);
+  console.log(`🔌 MQTT: ${mqttClient.connected ? 'Connected' : 'Connecting...'}`);
+  console.log('📊 Features: Basic Monitoring + Control');
+  console.log('='.repeat(50) + '\n');
+  
+  console.log('💡 Tips:');
+  console.log('  - Dashboard: http://localhost:3000');
+  console.log('  - Test API: http://localhost:3000/api/health');
+  console.log('  - Add AI later: Update with Gemini API key');
+  console.log('  - Add ML later: Train model & integrate');
+  console.log('');
+});
+
+process.on('SIGINT', () => {
+  console.log('\n🛑 Shutting down...');
+  mqttClient.end();
+  process.exit(0);
+});
